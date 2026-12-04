@@ -1,0 +1,27 @@
+[project]
+name = "handrehab"
+version = "0.2.0"
+description = "On-device hand rehabilitation tracker (finger-tap / open-close counting) for Raspberry Pi"
+requires-python = ">=3.9"
+dependencies = ["numpy>=1.26", "psutil>=5.9"]
+
+[project.optional-dependencies]
+cv = ["opencv-python>=4.9", "mediapipe>=0.10"]     # mediapipe = optional reference back-end
+tflite = ["ai-edge-litert>=1.0"]                    # two-stage CPU pipeline (tflite-runtime also works)
+ui = ["Pillow>=10"]
+report = ["matplotlib>=3.7"]                        # PNG slide charts
+dev = ["pytest>=8"]
+
+[project.scripts]
+handrehab = "handrehab.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

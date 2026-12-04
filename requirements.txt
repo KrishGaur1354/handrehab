@@ -1,0 +1,12 @@
+numpy>=1.26
+psutil>=5.9
+opencv-python>=4.9
+Pillow>=10
+ai-edge-litert>=1.0      # or tflite-runtime on the Pi (needed for the Coral delegate)
+mediapipe>=0.10          # optional reference back-end
+matplotlib>=3.7          # optional: PNG charts for the slides
+pytest>=8
+# On Raspberry Pi use scripts/setup_pi.sh, which also installs:
+#   libedgetpu1-std          (Coral)
+#   hailo-all                (Hailo-8, Pi 5)
+#   python3-picamera2        (CSI camera)
