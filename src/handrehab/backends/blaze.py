@@ -242,6 +242,11 @@ class BlazeHandTracker(HandTracker):
         # confident disagreements. A quantised (INT8) handedness head flickers; without this, one bad frame
         # dropped tracking and re-ran the palm detector (12-19 % of frames on the Pi 4 + Coral).
         self.flip_frames, self.flip_confidence = 8, 0.8
+        # Optional safety net for an unreliable (INT8 / Edge TPU) landmark model: when its result for a ROI is
+        # not trustworthy, the same crop is re-run on a float CPU landmark engine for that frame only.
+        self.fallback_landmark = None
+        self.fallback_below = 0.8
+        self.fallback_frames = 0
         self._side: Optional[str] = None
         self._flip_count = 0
         self.handedness_flips_suppressed = 0
@@ -271,10 +276,10 @@ class BlazeHandTracker(HandTracker):
             rois.append(palm_to_roi(box, kp, w, h))
         return rois
 
-    def _landmarks(self, rgb, roi: Roi):
+    def _landmarks(self, rgb, roi: Roi, engine=None):
         crop, m = crop_roi(rgb, roi)
         t0 = time.perf_counter()
-        raw = self.landmark.run(crop)
+        raw = (engine or self.landmark).run(crop)
         self._t["landmark_ms"] += (time.perf_counter() - t0) * 1000
         lm, presence, handed = split_landmark_outputs(raw)
         if self.outputs_are_logits:
@@ -303,6 +308,13 @@ class BlazeHandTracker(HandTracker):
         hands = []
         for roi in rois:
             pts, xy, presence, side, used, p_right = self._landmarks(rgb, roi)
+            if self.fallback_landmark is not None and presence < self.fallback_below:
+                # untrustworthy primary result: ask the float model about the same crop
+                alt = self._landmarks(rgb, roi, self.fallback_landmark)
+                if alt[2] > presence:
+                    pts, xy, presence, side, used, p_right = alt
+                    self.fallback_frames += 1
+                    self._t["fallback"] = 1.0
             if presence >= self.min_presence:
                 hands.append([pts, xy, presence, side, used, p_right])
         chosen = None
@@ -330,6 +342,7 @@ class BlazeHandTracker(HandTracker):
         else:
             self._roi = None
         total = (time.perf_counter() - start) * 1000
+        self._t.setdefault("fallback", 0.0)
         timings = dict(self._t, prepost_ms=max(total - self._t["detect_ms"] - self._t["landmark_ms"], 0.0),
                        tracker_ms=total)
         if chosen is None:
@@ -344,7 +357,7 @@ class BlazeHandTracker(HandTracker):
         return probe() if probe else {}
 
     def close(self) -> None:
-        for engine in (self.palm, self.landmark):
+        for engine in (self.palm, self.landmark, self.fallback_landmark):
             closer = getattr(engine, "close", None)
             if closer:
                 closer()

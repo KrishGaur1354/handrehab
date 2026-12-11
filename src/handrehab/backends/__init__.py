@@ -25,7 +25,7 @@ def create_tracker(name: str, **kw) -> HandTracker:
                              **_only(kw, "palm_model", "landmark_model", "threads", "outputs_are_logits"))
     if name == "hailo":
         from .hailo_backend import HailoTracker
-        return HailoTracker(**_only(kw, "palm_hef", "landmark_hef", "outputs_are_logits"))
+        return HailoTracker(**_only(kw, "palm_hef", "landmark_hef", "outputs_are_logits", "threads"))
     raise ValueError(f"unknown backend {name!r}")
 
 

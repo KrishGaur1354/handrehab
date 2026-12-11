@@ -1,3 +1,5 @@
+import csv
+
 import numpy as np
 
 from handrehab.backends.synthetic import SyntheticTracker, make_hand
@@ -18,6 +20,57 @@ def test_hysteresis_ignores_jitter():
     for i, v in enumerate([0.1, 0.7, 0.45, 0.5, 0.4, 0.1, 0.7, 0.2]):
         c.update(i, v)
     assert c.count == 2  # wobble between 0.4 and 0.5 is not a cycle
+
+
+def test_reset_partial_cancels_cycle_without_losing_completed_ones():
+    c = HysteresisCounter(lo=0.25, hi=0.6)
+    c.update(0.0, 0.7)
+    c.reset_partial()
+    c.update(0.2, 0.1)
+    assert c.count == 0
+    c.update(0.3, 0.7)
+    c.update(0.4, 0.1)
+    assert c.count == 1
+
+
+def tap_hand(value):
+    """A 21-point hand whose thumb-index signal is exactly `value` palm lengths."""
+    p = np.zeros((21, 3), np.float32)
+    p[:, :2] = 0.5
+    p[0] = (0.5, 0.6, 0)            # wrist
+    p[9] = (0.5, 0.5, 0)            # middle MCP: palm length 0.1
+    p[4] = (0.3, 0.5, 0)            # thumb tip
+    p[8] = (0.3 + value * 0.1, 0.5, 0)
+    return p
+
+
+def test_long_gap_cancels_partial_repetition():
+    ex = FingerTap()
+    ex.update(HandFrame(t=0.0, points=tap_hand(0.8), score=0.9))
+    ex.update(HandFrame(t=1.5, points=tap_hand(0.1), score=0.9))   # hand was away for 1.5 s
+    assert ex.count == 0 and ex.partial_resets == 1
+    ex.update(HandFrame(t=2.0, points=tap_hand(0.8), score=0.9))
+    ex.update(HandFrame(t=2.2, points=tap_hand(0.1), score=0.9))
+    assert ex.count == 1
+
+
+def test_short_tracking_dropout_keeps_a_repetition():
+    ex = FingerTap()
+    ex.update(HandFrame(t=0.0, points=tap_hand(0.8), score=0.9))
+    ex.update(HandFrame(t=0.1, points=None, score=0.0))
+    ex.update(HandFrame(t=0.2, points=tap_hand(0.1), score=0.9))
+    assert ex.count == 1 and ex.partial_resets == 0
+
+
+def test_pause_cancels_the_rep_in_progress():
+    ex = FingerTap()
+    ex.update(HandFrame(t=0.0, points=tap_hand(0.8), score=0.9))
+    ex.cancel_partial()                     # what LiveSession.pause() does
+    ex.update(HandFrame(t=0.2, points=tap_hand(0.1), score=0.9))
+    assert ex.count == 0 and ex.partial_resets == 1
+    ex.update(HandFrame(t=0.3, points=tap_hand(0.8), score=0.9))
+    ex.update(HandFrame(t=0.5, points=tap_hand(0.1), score=0.9))
+    assert ex.count == 1
 
 
 def test_geometry_is_scale_invariant():
@@ -69,5 +122,12 @@ def test_low_confidence_frames_skipped():
 def test_session_log(tmp_path):
     p = tmp_path / "s.csv"
     log_session(p, {"exercise": "finger_tap", "count": 5}, "right", "synthetic")
-    log_session(p, {"exercise": "finger_tap", "count": 6}, "right", "synthetic")
-    assert len(p.read_text().strip().splitlines()) == 3
+    log_session(p, {"exercise": "finger_tap", "count": 6, "partial_resets": 2,
+                    "in_range_reps": 4, "in_range_pct": 0.8}, "right", "synthetic")
+    lines = p.read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 3
+    with p.open(newline="", encoding="utf-8") as stream:
+        rows = list(csv.DictReader(stream))
+    assert rows[-1]["partial_resets"] == "2" and rows[-1]["in_range_reps"] == "4"
+    assert float(rows[-1]["in_range_pct"]) == 0.8
+    assert "in_range_pct" in lines[0]

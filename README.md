@@ -1,5 +1,7 @@
 # HandRehab: On-Device Hand Rehabilitation Tracker
 
+[![tests](https://github.com/KrishGaur1354/handrehab/actions/workflows/tests.yml/badge.svg)](https://github.com/KrishGaur1354/handrehab/actions/workflows/tests.yml)
+
 Finger-tap, open/close and finger-to-thumb counting for post-stroke home practice. It runs on a Raspberry Pi 4 or 5
 on the CPU, a Coral Edge TPU, or a Hailo-8. Only landmarks and metrics are kept; no video is stored or uploaded.
 This is a prototype, not a medical device. The proposal is in `M11502801_M11402822(1).pdf`.
@@ -26,9 +28,13 @@ This is a prototype, not a medical device. The proposal is in `M11502801_M114028
   landmark error, and a tracking ablation. Output is an HTML report, a CSV and 16:9 PNG charts for the slides.
 - **Desktop app** (`ui.py`, `live.py`): vision runs on a worker thread. The app has four tabs:
   - **Practice:** live overlay, movement-signal plot with the thresholds, goal, calibration, session summary.
-  - **My progress:** trends, CSV/HTML export for the care team.
+    Setup is locked while counting; a pause banner, per-repetition range feedback, a goal celebration and a
+    "Practice again" button keep the session usable on a touchscreen.
+  - **My progress:** trends, active days and streaks, and CSV/HTML export for the care team.
   - **System monitor:** live FPS, stage latency, temperature, clock, power, throttling.
   - **Benchmarks:** run the protocol and view the five-configuration matrix.
+- **Care-team progress report** (`report.py`, `progress.py`): a printable self-contained HTML page with headline
+  stats, per-session and per-week repetition charts, an exercise breakdown and the full session table.
 
 ## Quick start (laptop)
 
@@ -97,14 +103,15 @@ The full protocol, the metric definitions and how power is measured are in
 | `src/handrehab/bench.py`, `report.py`, `parity.py` | benchmark harness, comparison report, back-end parity |
 | `src/handrehab/live.py`, `ui.py` | threaded live session, desktop app |
 | `scripts/`, `tools/` | Pi setup, Hailo HEF download, Coral INT8 build, calibration sets, benchmark runner |
-| `tests/` | 30 tests on synthetic hands and fake engines; no hardware needed |
+| `tests/` | 41 tests on synthetic hands and fake engines; no hardware needed |
 
 ## Status and known gaps
 
-- Implemented and verified on a laptop: TFLite CPU pipeline (parity with MediaPipe), telemetry readers, harness,
-  report, app.
-- Implemented but **not yet run on hardware**: the Coral engine (needs the INT8 models built by the script) and the
-  Hailo engine (HailoRT ≥ 4.18 InferModel API). Hailo Model Zoo HEFs differ in output layout and activation;
+- Implemented and verified on a laptop and Raspberry Pi 4: TFLite CPU pipeline (parity with MediaPipe), telemetry
+  readers, harness, report, app, and the Coral engine. Coral runs **hybrid**: INT8 landmarks on the Edge TPU, the
+  palm detector on the CPU (the compiler does not accept that graph).
+- Implemented but **not yet run on hardware**: the Hailo engine (HailoRT ≥ 4.18 InferModel API). Hailo Model Zoo
+  HEFs differ in output layout and activation;
   `split_palm_outputs` / `split_landmark_outputs` handle per-scale outputs. Presence and handedness are read as
   probabilities (as in the `.task` models); if a HEF outputs raw logits instead, pass `--logits`. Check with
   `handrehab parity --ref tflite --test hailo`.

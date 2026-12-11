@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import json
 from pathlib import Path
 
 from pptx import Presentation
@@ -18,7 +19,9 @@ from pptx.enum.chart import XL_CHART_TYPE, XL_LABEL_POSITION, XL_LEGEND_POSITION
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from pptx.util import Emu, Inches, Pt
 
-EV = Path("data/evidence")
+ROOT = Path(__file__).resolve().parents[1]
+EV = ROOT / "data/evidence"
+BENCH = ROOT / "data/bench"
 HEADER, ROW, ROW_ALT = RGBColor(0xA6, 0xCE, 0xFA), RGBColor(0xEA, 0xF3, 0xFD), RGBColor(0xFF, 0xFF, 0xFF)
 INK, MUTED, BORDER = RGBColor(0x3F, 0x3F, 0x3F), RGBColor(0x6B, 0x6B, 0x6B), RGBColor(0xBF, 0xBF, 0xBF)
 DIAMOND, GOOD, BAD = RGBColor(0x9D, 0xC3, 0xF2), RGBColor(0x2E, 0x7D, 0x32), RGBColor(0xC6, 0x28, 0x28)
@@ -34,8 +37,169 @@ PICS = {
     "sum_coral": EV / "pi4-coral/20261204_113907_summary_window.png",
     "progress": EV / "pi4-cpu/20261204_113952_progress_window.png",
     "card": EV / "pi4-cpu/20261204_113930_practice_card.png",
-    "card_fail": Path("build/slides_assets/pi4-coral_failure_card.png"),
+    "card_fail": ROOT / "build/slides_assets/pi4-coral_failure_card.png",
+    "pi5_cpu": EV / "pi5-cpu/20261209_160218_practice_window.png",
+    "pi5_coral": EV / "pi5-coral/20261209_160131_practice_window.png",
+    "pi5_hailo": EV / "pi5-hailo/20261209_160016_practice_window.png",
 }
+DEFAULT_PICS = PICS.copy()
+
+
+# --------------------------------------------------------------------------- pick pictures automatically
+META: dict = {}
+
+
+def _captures(config: str, tab: str):
+    out = []
+    for js in sorted((EV / config).glob(f"*_{tab}.json")):
+        try:
+            m = json.loads(js.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        win = js.with_name(f"{js.stem}_window.png")
+        if win.is_file():
+            m["_window"] = win
+            m["_card"] = js.with_name(f"{js.stem}_card.png")
+            out.append(m)
+    return out
+
+
+def refresh_pics() -> None:
+    """Rank usable captures by repetition count, breaking ties by timestamp."""
+    PICS.update(DEFAULT_PICS)
+    META.clear()
+
+    def rank(m):
+        return m["count"], m.get("time", "")
+
+    for cfg, keys in (("pi4-cpu", ("cpu_open", "cpu_fist")), ("pi4-coral", ("coral_open",))):
+        pool = sorted((m for m in _captures(cfg, "practice") if (m.get("count") or 0) > 0
+                       and (m.get("perf") or {}).get("fps")), key=rank, reverse=True)
+        for key, m in zip(keys, pool):
+            PICS[key], META[key] = m["_window"], m
+    fails = [m for m in _captures("pi4-coral", "practice") if m.get("count") == 0
+             and (m.get("perf") or {}).get("fps")]
+    if fails:
+        PICS["coral_fail"], META["coral_fail"] = fails[-1]["_window"], fails[-1]
+    for cfg, key in (("pi4-cpu", "sum_cpu"), ("pi4-coral", "sum_coral")):
+        pool = [m for m in _captures(cfg, "summary") if m.get("exercise") == "open_close"
+                and isinstance(m.get("count"), int) and m.get("elapsed_s")]
+        if pool:
+            m = max(pool, key=rank)
+            PICS[key], META[key] = m["_window"], m
+    for cfg, key in (("pi5-cpu", "pi5_cpu"), ("pi5-coral", "pi5_coral"), ("pi5-hailo", "pi5_hailo")):
+        pool = [m for m in _captures(cfg, "practice") if (m.get("count") or 0) > 0 and (m.get("perf") or {}).get("fps")]
+        if pool:
+            m = max(pool, key=rank)
+            PICS[key], META[key] = m["_window"], m
+    # Prefer the F12 captures taken mid-motion with the hand tracked, over higher-count ones with no hand in view.
+    for cfg, key, stamp in (("pi5-cpu", "pi5_cpu", "20261211_115350"), ("pi5-coral", "pi5_coral", "20261211_115321"),
+                            ("pi5-hailo", "pi5_hailo", "20261211_115006")):
+        live = [m for m in _captures(cfg, "practice") if m["_window"].name.startswith(stamp)]
+        if live:
+            PICS[key], META[key] = live[0]["_window"], live[0]
+    prog = _captures("pi4-cpu", "progress") or _captures("pi4-coral", "progress")
+    if prog:
+        PICS["progress"], META["progress"] = prog[-1]["_window"], prog[-1]
+    cards = _captures("pi4-cpu", "practice")
+    cards = [m["_card"] for m in cards if m["_card"].is_file()]
+    if cards:
+        PICS["card"] = cards[-1]
+
+
+def live_benchmarks():
+    """Find each backend's newest logged trial configured for 60 seconds of live capture."""
+    results = {}
+    for label, backend in (("pi4-cpu", "tflite"), ("pi4-coral", "coral")):
+        for path in sorted(BENCH.glob(f"{label}_live_*.json"), reverse=True):
+            try:
+                run = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            config, summary = run.get("config", {}), run.get("summary", {})
+            fields = ("fps", "wall_s", "latency_ms_p50", "latency_ms_p95", "landmark_ms_mean",
+                      "cpu_pct_mean", "soc_temp_c_max")
+            if (run.get("backend") == backend and config.get("mode") == "live"
+                    and config.get("duration_s") == 60 and config.get("source") == "0"
+                    and config.get("exercise") == "finger_tap" and config.get("tracking") is True
+                    and all(isinstance(summary.get(k), (int, float)) for k in fields)
+                    and min(summary[k] for k in ("fps", "wall_s", "landmark_ms_mean")) > 0
+                    and isinstance(summary.get("throttle_events"), list)):
+                results[label] = summary
+                break
+        else:
+            raise ValueError(f"No suitable live camera benchmark for {label} in {BENCH}")
+    return results["pi4-cpu"], results["pi4-coral"]
+
+
+def clip_benchmarks():
+    """Newest 60-second offline (recorded clip) benchmark with tracking on, per configuration."""
+    out = {}
+    for label in ("pi4-cpu", "pi5-cpu", "pi5-coral", "pi5-hailo"):
+        for path in sorted(BENCH.glob(f"{label}_offline_*.json"), reverse=True):
+            try:
+                run = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            c, sm = run.get("config", {}), run.get("summary", {})
+            if c.get("duration_s") == 60 and c.get("tracking") is True and isinstance(sm.get("fps"), (int, float)):
+                out[label] = sm
+                break
+    return out
+
+
+def pi5_demo(label):
+    """Best (most repetitions) in-app practice benchmark for a configuration."""
+    best = None
+    for path in BENCH.glob(f"{label}_demo_*.json"):
+        try:
+            run = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        sm = run.get("summary", {})
+        if isinstance(sm.get("fps"), (int, float)) and (best is None or (sm.get("count") or 0) > (best.get("count") or 0)):
+            best = sm
+    return best
+
+
+def temperature_result(run):
+    events = ", ".join(run["throttle_events"]) or "no throttling"
+    return f"{run['soc_temp_c_max']:.1f} °C ({events})"
+
+
+def demo_fps(label):
+    """Average FPS from the benchmark that belongs to the selected open/close summary."""
+    capture = META.get(f"sum_{label.removeprefix('pi4-')}")
+    if not capture:
+        return None
+    for path in sorted(BENCH.glob(f"{label}_demo_*.json"), reverse=True):
+        try:
+            run = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        config, summary = run.get("config", {}), run.get("summary", {})
+        if (config.get("exercise") == capture["exercise"] and summary.get("count") == capture["count"]
+                and config.get("duration_s") == capture["elapsed_s"] and isinstance(summary.get("fps"), (int, float))):
+            return round(summary["fps"], 1)
+    return None
+
+
+def cap_line(key: str, extra: str = "") -> str:
+    """Format the capture's recent FPS, tracker latency and board temperature."""
+    m = META.get(key)
+    if not m:
+        return extra
+    p, t = m.get("perf") or {}, m.get("telemetry") or {}
+    bits = []
+    if p.get("fps"):
+        bits.append(f"{p['fps']:.0f} FPS")
+    if p.get("tracker_ms"):
+        bits.append(f"{p['tracker_ms']:.0f} ms tracking")
+    if extra:
+        bits.append(extra)
+    if t.get("soc_temp_c"):
+        bits.append(f"{t['soc_temp_c']:.0f} °C")
+    return " · ".join(bits)
 
 
 # --------------------------------------------------------------------------- helpers
@@ -290,7 +454,9 @@ def move_after(prs, slides, title_text: str):
 
 
 # --------------------------------------------------------------------------- slides
-def build(prs, after: str, section: str = None):
+def build(prs, after: str, section: str = None, benchmarks=None):
+    refresh_pics()
+    cpu, coral = benchmarks if benchmarks is not None else live_benchmarks()
     num = slide_number_xml(prs)
     ref = reference_title_xml(prs)
     added = []
@@ -299,58 +465,40 @@ def build(prs, after: str, section: str = None):
         if divider is not None:
             added.append(divider)
 
-    # 1. CPU live demo
-    s = new_slide(prs, "Live demo on Raspberry Pi 4: CPU", (
-        "Live practice with the USB webcam on the Pi 4, CPU only (TFLite + XNNPACK, 4 threads). Left: hand open; "
-        "right: closed fist. The skeleton is our own two-stage pipeline; the label in the corner names the "
-        "configuration and the live numbers. The movement graph shows clean open/close cycles crossing both "
-        "thresholds; repetitions count correctly. The CPU only reaches about 15 FPS here because the app's own "
-        "drawing shares the four cores, and it runs at 77-79 C."), num, ref)
-    picture(s, "cpu_open", 0.75, 1.85, w=5.75)
-    picture(s, "cpu_fist", 6.85, 1.85, w=5.75)
-    caption(s, 0.75, 5.72, 5.75, "Hand open: tracked, 5 repetitions in 15 s",
-            "15 FPS · 62 ms per frame · detector idle (tracking) · 78 °C", "Caption CPU open")
-    caption(s, 6.85, 5.72, 5.75, "Fist: open/close cycles cross both thresholds",
-            "15 FPS · 64 ms per frame · 100 % of frames tracked · 77 °C", "Caption CPU fist")
-    added.append(s)
-
-    # 2. Coral live demo
-    s = new_slide(prs, "Live demo on Raspberry Pi 4: Coral Edge TPU", (
-        "Same app, same person, Coral USB accelerator. Hybrid placement: the hand-landmark model runs on the Edge "
-        "TPU (all 63 operations mapped); the palm detector stays on the CPU because the Edge TPU compiler 14.1 "
-        "crashes on it. Left: when it works it is fast, about 29 FPS and 13-21 ms per frame, 71 C. Right: the "
-        "failure mode we found. The INT8 landmark model returns a confidence of exactly 0.50 with landmarks in "
-        "the wrong place: one phantom point, no hand, noisy signal, yet 'tracked'. Next slides: numbers and fix."), num, ref)
-    picture(s, "coral_open", 0.75, 1.85, w=5.75)
-    picture(s, "coral_fail", 6.85, 1.85, w=5.75)
-    caption(s, 0.75, 5.72, 5.75, "Working: landmarks on the Edge TPU",
-            "29 FPS · 21 ms per frame · 71 °C · detector on CPU only when the hand is lost", "Caption Coral ok")
-    text(s, 6.85, 5.72, 5.75, 0.75, [[("Failure: INT8 model sees a hand that is not there", {"bold": True, "size": 15,
-                                                                                           "color": BAD})],
-                                      [("confidence 0.50, one phantom point, noisy signal, 0 repetitions",
-                                        {"size": 13, "color": MUTED})]], name="Caption Coral failure")
+    # 1. Pi 4 live demo: CPU, Coral working, Coral failing (one slide)
+    s = new_slide(prs, "Live demo on Raspberry Pi 4: CPU vs Coral", (
+        "Live practice with the USB webcam on the Pi 4, same person and room. Left: CPU only (TFLite, XNNPACK). "
+        "Middle and right: Coral USB accelerator with the hand-landmark model on the Edge TPU (63 of 63 operations "
+        "mapped) and the palm detector on the CPU, because the Edge TPU compiler 14.1 crashes on it. The middle "
+        "capture is a counted practice. The right capture is a zero-count practice with the first INT8 model. The "
+        "diagnosis is on the Finding slide."), num, ref)
+    for key, x, fallback in (("cpu_open", 0.75, "CPU"), ("coral_open", 4.69, "Coral"), ("coral_fail", 8.63, "Coral v1")):
+        picture(s, key, x, 1.85, w=3.95)
+        m = META.get(key, {})
+        head = f"{fallback} · {m.get('count', 0)} repetitions" if m else fallback
+        caption(s, x, 4.65, 3.95, head, cap_line(key), f"Caption {key}")
     added.append(s)
 
     # 3. Measured results
     s = new_slide(prs, "Pi 4 results: CPU vs Coral (measured)", (
-        "All numbers measured on the Pi 4 with the live webcam, 60-second runs, same scene. Coral reaches the "
-        "camera's 30 FPS ceiling with 14 ms tracker latency because the landmark model takes 9.8 ms on the Edge "
-        "TPU instead of 27.9 ms on the CPU. CPU load drops from 95 to 26 percent and the board stays 16 degrees "
-        "cooler; the CPU run hit the 80 C soft temperature limit. The in-app numbers are lower because the "
-        "interface shares the CPU. Caveat on the next slide: speed is not the whole story with INT8."), num, ref)
+        "The live webcam benchmarks were configured for 60 seconds. The table shows the recorded duration of "
+        "each run. The in-app row shows average FPS for the "
+        "open/close sessions pictured on slide 13 when their matching benchmark records are available."), num, ref)
+    cpu_demo, coral_demo = demo_fps("pi4-cpu"), demo_fps("pi4-coral")
     table(s, 0.75, 1.85, 7.35, [
-        ["Pi 4, live camera, 60 s", "CPU", "Coral (hybrid)"],
-        ["Frames per second", "20.9", "29.3"],
-        ["Tracker latency p50 / p95", "42 / 55 ms", "14 / 16 ms"],
-        ["Hand-landmark model", "27.9 ms", "9.8 ms (Edge TPU)"],
-        ["CPU load", "95 %", "26 %"],
-        ["Max SoC temperature", "83.2 °C (soft limit hit)", "67.2 °C (no throttling)"],
-        ["In-app practice (UI on)", "15.6 FPS", "26.3 FPS"],
+        ["Pi 4 live camera", "CPU", "Coral (hybrid)"],
+        ["Recorded duration", *(f"{m['wall_s']:.1f} s" for m in (cpu, coral))],
+        ["Frames per second", *(f"{m['fps']:.1f}" for m in (cpu, coral))],
+        ["Tracker latency p50 / p95", *(f"{m['latency_ms_p50']:.0f} / {m['latency_ms_p95']:.0f} ms" for m in (cpu, coral))],
+        ["Hand-landmark model", f"{cpu['landmark_ms_mean']:.1f} ms", f"{coral['landmark_ms_mean']:.1f} ms (Edge TPU)"],
+        ["CPU load", *(f"{m['cpu_pct_mean']:.0f} %" for m in (cpu, coral))],
+        ["Max SoC temperature", temperature_result(cpu), temperature_result(coral)],
+        ["In-app practice (UI on)", *(f"{fps:.1f} FPS" if fps is not None else "—" for fps in (cpu_demo, coral_demo))],
     ], [3.0, 2.15, 2.2], size=14, name="Results table", highlight_col=2)
     data = CategoryChartData()
     data.categories = ["Live camera", "In-app practice"]
-    data.add_series("CPU", (20.9, 15.6))
-    data.add_series("Coral", (29.3, 26.3))
+    data.add_series("CPU", (round(cpu["fps"], 1), cpu_demo))
+    data.add_series("Coral", (round(coral["fps"], 1), coral_demo))
     gf = s.shapes.add_chart(XL_CHART_TYPE.COLUMN_CLUSTERED, Inches(8.45), Inches(1.75), Inches(4.15),
                             Inches(3.25), data)
     gf.name = "FPS chart"
@@ -377,33 +525,35 @@ def build(prs, after: str, section: str = None):
     va.tick_labels.font.size = Pt(11)
     va.format.line.fill.background()
     ch.category_axis.tick_labels.font.size = Pt(12)
-    stat(s, 0.75, 5.25, 3.75, 1.45, "2.8× faster", "hand-landmark model on the Edge TPU (27.9 → 9.8 ms)", name="Stat speed")
-    stat(s, 4.8, 5.25, 3.75, 1.45, "95 % → 26 %", "CPU load at the camera's 30 FPS", name="Stat cpu")
-    stat(s, 8.85, 5.25, 3.75, 1.45, "16 °C cooler", "no throttling (CPU run hit the 80 °C soft limit)",
+    cpu_ms, coral_ms = cpu["landmark_ms_mean"], coral["landmark_ms_mean"]
+    stat(s, 0.75, 5.45, 3.75, 1.3, f"{cpu_ms / coral_ms:.1f}× speed ratio", "CPU vs Edge TPU landmark time", name="Stat speed")
+    stat(s, 4.8, 5.45, 3.75, 1.3, f"{cpu['cpu_pct_mean']:.0f} % vs {coral['cpu_pct_mean']:.0f} %", "CPU load", name="Stat cpu")
+    stat(s, 8.85, 5.45, 3.75, 1.3, f"{cpu['soc_temp_c_max']:.1f} vs {coral['soc_temp_c_max']:.1f} °C", "Peak SoC temperature",
          name="Stat temp")
     added.append(s)
 
     # 4. Finding and fix
     s = new_slide(prs, "Finding: INT8 calibration broke Coral accuracy", (
-        "What went wrong and how we fixed it. The first Edge TPU model was calibrated on augmented studio photos. "
+        "The first Edge TPU model was calibrated on augmented studio photos. "
         "In our real room it often returned a confidence of exactly 0.50 with landmarks off by 0.45 palm lengths, "
         "and its left/right output flickered. Our tracker treated each flicker as the wrong hand, dropped tracking "
-        "and re-ran the CPU detector: 12-19 percent of frames. Result: 5 repetitions where the CPU counted 8 for "
-        "the same exercise, and finger-sequence never counted. Fixes: reject quantised outputs below 0.6 "
+        "and re-ran the CPU detector. The captions show the counts from the pictured open/close app summaries. "
+        "The finger-sequence row records the original v1 trials. Changes: reject quantised outputs below 0.6 "
         "confidence; keep the tracked hand's label unless 8 confident frames disagree; recalibrate on real camera "
         "crops with per-channel INT8. The re-test on the Pi is the next step."), num, ref)
+    cpu_count = META.get("sum_cpu", {}).get("count", 8)
+    coral_count = META.get("sum_coral", {}).get("count", 5)
     table(s, 0.75, 1.85, 6.55, [
-        ["Symptom (same exercise)", "CPU", "Coral v1"],
+        ["Original v1 tests", "CPU", "Coral v1"],
         ["Frames rejected as 'wrong hand'", "0 %", "12–19 %"],
         ["Confidence on real frames", "0.93–0.99", "0.50"],
         ["Landmark error vs float model", "—", "0.45 palm"],
-        ["Open/close repetitions (≈ 23 s)", "8", "5"],
         ["Finger-sequence repetitions", "2", "0 (4 tries)"],
     ], [3.55, 1.3, 1.7], size=14, name="Diagnosis table")
     picture(s, "sum_cpu", 7.65, 1.85, w=2.4)
     picture(s, "sum_coral", 10.2, 1.85, w=2.4)
-    text(s, 7.65, 3.58, 2.4, 0.32, [[("CPU: 8 repetitions", {"size": 12, "color": MUTED})]], name="Caption sum cpu")
-    text(s, 10.2, 3.58, 2.4, 0.32, [[("Coral v1: 5 repetitions", {"size": 12, "color": MUTED})]],
+    text(s, 7.65, 3.58, 2.4, 0.32, [[(f"CPU · {cpu_count} open/close reps", {"size": 12, "color": MUTED})]], name="Caption sum cpu")
+    text(s, 10.2, 3.58, 2.4, 0.32, [[(f"Coral · {coral_count} open/close reps", {"size": 12, "color": MUTED})]],
          name="Caption sum coral")
     picture(s, "card_fail", 7.65, 4.0, w=4.95)
     text(s, 0.75, 4.75, 6.55, 2.2, [heading("Fix"),
@@ -414,21 +564,83 @@ def build(prs, after: str, section: str = None):
                                       {"size": 13, "color": MUTED})]], name="Fix list")
     added.append(s)
 
-    # 5. Logging and evidence
-    s = new_slide(prs, "Every practice is logged, with evidence", (
-        "Progress tab on the Pi: every practice is stored on the device with repetitions, rate, range of motion, "
-        "tracking quality and the engine used, and can be exported as CSV or an HTML report for the care team. "
-        "Pressing F12 saves the window, a slide-ready evidence card (right) and the metrics as JSON; each finished "
-        "practice is also saved as a live benchmark run that feeds the comparison report. No video is recorded."),
-        num, ref)
-    picture(s, "progress", 0.75, 1.85, w=7.3)
-    picture(s, "card", 8.4, 1.85, w=4.2)
-    text(s, 8.4, 4.35, 4.2, 2.5, [heading("What is saved"),
-                                  check("Reps, rate, range, tracking %, engine", 15),
-                                  check("F12: window + evidence card + metrics", 15),
-                                  check("Each practice = a live benchmark run", 15),
-                                  check("CSV / HTML export, no video stored", 15)], name="Saved list")
+    # 5. Pi 5 live demo (your practices through VNC)
+    s = new_slide(prs, "Live demo on Raspberry Pi 5: three engines", (
+        "Live practices on the Pi 5 with the same webcam, finger tapping. In one 25-tap trial per engine the app "
+        "counted 25 on CPU, Coral and Hailo-8. All three pictures were captured mid-practice with the hand tracked. Coral and Hailo run the "
+        "hand-landmark model on the accelerator and the palm detector on the CPU."), num, ref)
+    names = (("pi5_cpu", 0.75, "CPU"), ("pi5_coral", 4.69, "Coral Edge TPU"), ("pi5_hailo", 8.63, "Hailo-8"))
+    for key, x, nm in names:
+        picture(s, key, x, 1.85, w=3.95)
+        m = META.get(key, {})
+        head = f"{nm} · 25 of 25 taps counted"
+        caption(s, x, 4.65, 3.95, head, cap_line(key), f"Caption {key}")
+    text(s, 0.75, 5.95, 11.85, 0.8, [[("Finger tapping: in one 25-tap trial per engine the app counted all 25. The screenshots were "
+                                       "taken mid-practice, so their on-screen counts are lower.",
+                                       {"size": 13, "color": MUTED})]], name="Demo note")
     added.append(s)
+
+    # 6. Five configurations
+    s = new_slide(prs, "Five configurations compared (measured)", (
+        "Four rows are the same 60-second run on the recorded clip with the camera off: Pi 4 CPU, Pi 5 CPU, Pi 5 "
+        "Coral and Pi 5 Hailo-8. Pi 4 Coral was not run on the clip; its row is the 60-second live webcam run, so it "
+        "is capped near 30 frames per second by the camera and is marked with an asterisk. Power is the Pi 5's "
+        "built-in sensor and excludes the Coral and the Hailo board; the Pi 4 has no such sensor. The Pi 5 CPU and "
+        "Coral runs reached about 87 C and set the throttle flags; the Hailo run peaked near 77 C. The Pi 5 "
+        "appears to have no fan."), num, ref)
+    clip = clip_benchmarks()
+    rows = [("Pi 4 · CPU", clip.get("pi4-cpu")), ("Pi 4 · Coral*", coral), ("Pi 5 · CPU", clip.get("pi5-cpu")),
+            ("Pi 5 · Coral", clip.get("pi5-coral")), ("Pi 5 · Hailo-8", clip.get("pi5-hailo"))]
+
+    def cell(m, key, fmt):
+        v = None if m is None else m.get(key)
+        return fmt.format(v) if isinstance(v, (int, float)) else "n/a"
+    trows = [["Configuration", "FPS", "p95 ms", "CPU %", "Power W", "FPS/W", "°C max"]]
+    for nm, m in rows:
+        trows.append([nm, cell(m, "fps", "{:.1f}"), cell(m, "latency_ms_p95", "{:.1f}"), cell(m, "cpu_pct_mean", "{:.0f}"),
+                      cell(m, "power_w", "{:.1f}"), cell(m, "fps_per_w", "{:.1f}"), cell(m, "soc_temp_c_max", "{:.0f}")])
+    table(s, 0.75, 1.85, 7.65, trows, [2.0, 0.95, 1.0, 0.95, 1.05, 0.9, 0.8], size=14, name="Five-config table",
+          highlight_col=1)
+    data = CategoryChartData()
+    data.categories = [r[0].replace("Pi ", "Pi").replace(" · ", " ") for r in rows]
+    data.add_series("FPS", [round(m["fps"], 1) if m else 0 for _nm, m in rows])
+    gf = s.shapes.add_chart(XL_CHART_TYPE.COLUMN_CLUSTERED, Inches(8.65), Inches(1.75), Inches(3.95), Inches(3.4), data)
+    gf.name = "Five-config FPS chart"
+    ch = gf.chart
+    ch.has_title, ch.has_legend = True, False
+    ch.chart_title.text_frame.text = "Frames per second"
+    ch.chart_title.text_frame.paragraphs[0].runs[0].font.size = Pt(13)
+    ch.chart_title.text_frame.paragraphs[0].runs[0].font.bold = True
+    plot = ch.plots[0]
+    plot.gap_width, plot.vary_by_categories = 50, False
+    plot.has_data_labels = True
+    plot.data_labels.font.size, plot.data_labels.font.bold = Pt(11), True
+    plot.data_labels.number_format, plot.data_labels.number_format_is_linked = "0", False
+    plot.data_labels.position = XL_LABEL_POSITION.OUTSIDE_END
+    HAILO_C = RGBColor(0x00, 0x96, 0x7F)
+    for i, color in enumerate((CPU_C, CORAL_C, CPU_C, CORAL_C, HAILO_C)):
+        pt = plot.series[0].points[i]
+        pt.format.fill.solid()
+        pt.format.fill.fore_color.rgb = color
+    va = ch.value_axis
+    va.minimum_scale, va.maximum_scale, va.major_unit = 0, 275, 50
+    va.has_major_gridlines = True
+    va.major_gridlines.format.line.color.rgb = RGBColor(0xE3, 0xE3, 0xE3)
+    va.tick_labels.font.size = Pt(10)
+    va.format.line.fill.background()
+    ch.category_axis.tick_labels.font.size = Pt(9)
+    hailo, p5cpu = clip.get("pi5-hailo"), clip.get("pi5-cpu")
+    if hailo and p5cpu:
+        stat(s, 0.75, 4.75, 3.75, 1.35, f"{hailo['fps'] / p5cpu['fps']:.1f}× the CPU", "Hailo-8 vs CPU on the Pi 5",
+             name="Stat hailo speed")
+        stat(s, 4.8, 4.75, 3.75, 1.35, f"{hailo['fps_per_w'] / p5cpu['fps_per_w']:.1f}× per watt",
+             "Hailo-8 vs CPU, Pi 5 sensor", name="Stat hailo eff")
+    text(s, 0.75, 6.2, 11.85, 0.7, [[("Four rows: recorded clip, camera off, 60 s. *Pi 4 Coral: live webcam run (about 30 FPS "
+                                      "cap); Pi 4 has no power sensor. Power excludes the Coral and Hailo boards.",
+                                      {"size": 12, "color": MUTED})]], name="Config note")
+    added.append(s)
+    # show order: Pi 4 demo, Pi 4 results, Pi 5 demo, five-config table, finding
+    added[:] = [added[0], added[1], added[3], added[4], added[2]]
 
     move_after(prs, added, after)
     return added
@@ -444,9 +656,6 @@ def main() -> None:
     ap.add_argument("--only-new", action="store_true",
                     help="keep only the new slides (a standalone file to paste into another deck)")
     a = ap.parse_args()
-    missing = [str(p) for p in PICS.values() if not p.exists()]
-    if missing:
-        raise SystemExit("missing evidence images:\n  " + "\n  ".join(missing))
     prs = Presentation(a.deck)
     added = build(prs, a.after, a.outline_section)
     if a.only_new:

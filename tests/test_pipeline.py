@@ -297,3 +297,21 @@ def test_quantised_landmark_model_needs_more_confidence():
         assert t.min_presence == 0.6
     finally:
         tb.TFLiteEngine = orig
+
+
+def test_unreliable_primary_landmarks_fall_back_to_float_model():
+    class Bad(_FakeLandmarks):                       # an INT8 model stuck at "no idea": presence 0.50
+        def run(self, image):
+            lm, _p, hand, world = super().run(image)
+            return [lm * 0, np.array([[0.50]]), hand, world]
+
+    palm, good = _FakePalm(), _FakeLandmarks()
+    tracker = BlazeHandTracker(palm, Bad())
+    tracker.fallback_landmark = good
+    frame = np.zeros((480, 640, 3), np.uint8)
+    for i in range(5):
+        hf = tracker.process(frame, i * 0.03)
+        assert hf.points is not None and hf.score == pytest.approx(0.97)
+    assert tracker.fallback_frames == 5 and palm.calls == 1      # hand never lost, detector ran once
+    plain = BlazeHandTracker(_FakePalm(), Bad(), min_presence=0.6)   # no safety net: the hand is dropped
+    assert plain.process(frame, 0.0).points is None

@@ -86,6 +86,7 @@ class LiveSession:
         self._last_hf: Optional[HandFrame] = None
         self._status = ("info", "Starting camera and hand tracker...")
         self._accel = {}
+        self._missing_since: Optional[float] = None   # debounce short tracking dropouts in the status line
 
     # ------------------------------------------------------------------ control
     def start(self) -> "LiveSession":
@@ -103,6 +104,9 @@ class LiveSession:
             if self.state not in ("counting", "paused"):
                 return
             self._tick_clock()
+            if paused:
+                # Movement during the pause is not observed; never complete a rep across it.
+                self.exercise.cancel_partial()
             self._paused = paused
             self.state = "paused" if paused else "counting"
 
@@ -182,7 +186,9 @@ class LiveSession:
                     value = self.exercise.signal(hf.points)
                 if counting:
                     feed = hf if level in ("ok", "low") else HandFrame(t=t, points=None, score=hf.score)
-                    self.exercise.update(feed)
+                    with self._lock:
+                        if self._counting and not self._paused:   # a pause may have landed mid-frame
+                            self.exercise.update(feed)
                 logic_ms = (time.perf_counter() - l0) * 1000
                 draw_overlay(cv2, img, raw if self.smoother is None else hf,
                              highlight=(4, 8) if self.exercise_name == "finger_tap" else ())
@@ -236,7 +242,13 @@ class LiveSession:
         if hf.points is None:
             if counting:
                 self.quality["no_hand_frames"] += 1
+            now = time.perf_counter()
+            if self._missing_since is None:
+                self._missing_since = now
+            if now - self._missing_since < 0.3:       # a single dropped frame is normal; don't alarm the patient
+                return "ok", f"Tracking your {hand} hand. Keep going at your own pace."
             return "none", f"I can't see your {hand} hand yet. Hold it fully inside the camera view."
+        self._missing_since = None
         if hf.score < self.exercise.min_score:
             if counting:
                 self.quality["low_confidence_frames"] += 1
@@ -295,6 +307,13 @@ class LiveSession:
         m["active_s"] = self._active
         m["calibrated"] = self.calibration is not None
         m["smoothing"] = self.smoother is not None
+        cycles = getattr(getattr(self.exercise, "counter", None), "cycles", None)
+        if self.calibration is not None and cycles:
+            # A repetition counts as full-range when it covers at least 70 % of the calibrated range.
+            target = 0.7 * self.calibration.span
+            in_range = sum(1 for c in cycles if c.amplitude >= target)
+            m["in_range_reps"] = in_range
+            m["in_range_pct"] = in_range / len(cycles)
         perf = self._perf_summary()
         m["fps"] = perf.get("fps")
         return m

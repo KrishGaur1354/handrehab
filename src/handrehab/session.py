@@ -9,9 +9,10 @@ from pathlib import Path
 from typing import Dict
 
 FIELDS = ["date", "hand", "backend", "exercise", "count", "duration_s", "rate_hz",
-          "mean_amplitude", "amplitude_decay", "slowing", "pauses", "dropout_frames", "frames",
-          "no_hand_frames", "wrong_hand_frames", "low_confidence_frames", "accepted_frames",
-          "fps", "threshold_lo", "threshold_hi", "calibrated", "smoothing", "touch_accuracy"]
+          "mean_amplitude", "amplitude_decay", "slowing", "pauses", "dropout_frames", "partial_resets",
+          "frames", "no_hand_frames", "wrong_hand_frames", "low_confidence_frames", "accepted_frames",
+          "fps", "threshold_lo", "threshold_hi", "calibrated", "smoothing", "touch_accuracy",
+          "in_range_reps", "in_range_pct"]
 
 
 def log_session(path, metrics: Dict, hand: str, backend: str) -> None:
@@ -43,7 +44,7 @@ def log_session(path, metrics: Dict, hand: str, backend: str) -> None:
     row.update(date=dt.datetime.now().isoformat(timespec="seconds"), hand=hand,
                backend=backend, exercise=metrics["exercise"],
                count=metrics.get("count", metrics.get("sequences", "")))
-    with path.open("a", newline="") as f:
+    with path.open("a", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=fields)
         if new:
             w.writeheader()

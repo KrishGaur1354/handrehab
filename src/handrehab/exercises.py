@@ -11,13 +11,18 @@ class Exercise:
     name = "base"
     signal_label = ""
 
-    def __init__(self, min_score: float = 0.5):
+    def __init__(self, min_score: float = 0.5, max_gap_s: float = 0.75):
         self.min_score = min_score
+        # A longer gap means the hand left view (or practice was paused): a movement that spans it was
+        # not observed, so it must not be completed into a repetition when tracking resumes.
+        self.max_gap_s = max_gap_s
         self.t0: Optional[float] = None
         self.t_last = 0.0
         self.frames = 0
         self.dropped = 0
         self.last_value: Optional[float] = None
+        self.partial_resets = 0
+        self._last_valid_t: Optional[float] = None
 
     def _valid(self, f: HandFrame) -> bool:
         self.frames += 1
@@ -28,7 +33,19 @@ class Exercise:
         if not ok:
             self.dropped += 1
             self.last_value = None
-        return ok
+            return False
+        if self._last_valid_t is not None and f.t - self._last_valid_t > self.max_gap_s:
+            self._on_gap()
+        self._last_valid_t = f.t
+        return True
+
+    def _on_gap(self) -> None:
+        """Called when tracking resumes after a gap longer than `max_gap_s`."""
+
+    def cancel_partial(self) -> None:
+        """Drop a movement in progress without touching completed repetitions (pause or hand loss)."""
+        self._on_gap()
+        self._last_valid_t = None
 
     def update(self, f: HandFrame) -> None:
         raise NotImplementedError
@@ -52,7 +69,7 @@ class Exercise:
     def metrics(self) -> Dict:
         dur = (self.t_last - self.t0) if self.t0 is not None else 0.0
         return {"exercise": self.name, "duration_s": dur, "frames": self.frames,
-                "dropout_frames": self.dropped}
+                "dropout_frames": self.dropped, "partial_resets": self.partial_resets}
 
 
 class _CycleExercise(Exercise):
@@ -69,6 +86,11 @@ class _CycleExercise(Exercise):
         if self._valid(f):
             self.last_value = self.signal(f.points)
             self.counter.update(f.t, self.last_value)
+
+    def _on_gap(self) -> None:
+        if self.counter.mid_cycle:
+            self.partial_resets += 1
+        self.counter.reset_partial()
 
     @property
     def thresholds(self) -> Tuple[float, float]:
@@ -127,6 +149,7 @@ class FingerSequence(Exercise):
         self.correct = 0
         self.sequences = 0
         self._expected = 0
+        self._suppress_until_release = False
 
     @property
     def expected_finger(self) -> str:
@@ -139,11 +162,22 @@ class FingerSequence(Exercise):
     def signal(self, points):
         return min(norm_dist(points, THUMB_TIP, i) for i in FINGERTIPS.values())
 
+    def _on_gap(self) -> None:
+        # Do not count the same held touch twice if the hand disappears and comes back still touching.
+        if self.touching is not None:
+            self.partial_resets += 1
+        self.touching = None
+        self._suppress_until_release = True
+
     def update(self, f: HandFrame) -> None:
         if not self._valid(f):
             return
         d = {n: norm_dist(f.points, THUMB_TIP, i) for n, i in FINGERTIPS.items()}
         self.last_value = min(d.values())
+        if self._suppress_until_release:
+            if self.last_value >= self.release:
+                self._suppress_until_release = False
+            return
         if self.touching is not None:
             if d[self.touching] >= self.release:
                 self.touching = None

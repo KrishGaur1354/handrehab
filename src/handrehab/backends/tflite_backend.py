@@ -30,6 +30,11 @@ class TFLiteTracker(BlazeHandTracker):
             # score 0.9+ on the float model. Demand more confidence before accepting a quantised result.
             kw["min_presence"] = 0.6
         super().__init__(palm, landmark, **kw)
+        if landmark.on_edgetpu:
+            # Coral safety net: unreliable INT8 results are re-checked on the float CPU landmark model.
+            cpu_landmark = models.ensure_cpu_models()[1]
+            self.fallback_landmark = TFLiteEngine(cpu_landmark, threads=threads)
+            self.model_paths["landmark_fallback"] = str(cpu_landmark)
         self.name = "coral-edgetpu" if edgetpu else "tflite-cpu"
         self.runtime = palm.runtime
         self.placement = {"palm": "edgetpu" if palm.on_edgetpu else "cpu",

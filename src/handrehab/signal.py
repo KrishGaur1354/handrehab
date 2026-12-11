@@ -46,6 +46,23 @@ class HysteresisCounter:
             done = True
         return done
 
+    def reset_partial(self) -> None:
+        """Cancel a cycle in progress without discarding already completed cycles.
+
+        Used after a long tracking gap or a pause: the movement may have continued while the hand was
+        not observed, so completing it on return would add a repetition that never happened in view.
+        """
+        if self._state == "high":
+            self._state = "init"
+        self._t_start = 0.0
+        self._vmin = float("inf")
+        self._vmax = float("-inf")
+
+    @property
+    def mid_cycle(self) -> bool:
+        """True between crossing `hi` and returning below `lo`."""
+        return self._state == "high"
+
     @property
     def count(self) -> int:
         return len(self.cycles)

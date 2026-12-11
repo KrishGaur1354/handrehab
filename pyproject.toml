@@ -1,6 +1,6 @@
 [project]
 name = "handrehab"
-version = "0.2.0"
+version = "0.3.0"
 description = "On-device hand rehabilitation tracker (finger-tap / open-close counting) for Raspberry Pi"
 requires-python = ">=3.9"
 dependencies = ["numpy>=1.26", "psutil>=5.9"]

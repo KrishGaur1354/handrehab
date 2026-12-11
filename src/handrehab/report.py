@@ -444,52 +444,137 @@ and exact model file.</p><section>{devices}</section>
 </main></body></html>"""
 
 
+def _progress_svg(values, labels, title: str, unit: str = "repetitions") -> str:
+    """Simple dependency-free bar chart for the patient progress export."""
+    if not values:
+        return '<p class="empty">No practices recorded yet.</p>'
+    width, height, left, right, top, bottom = 720, 220, 44, 12, 20, 36
+    peak = _nice(max(max(values), 1) * 1.08)
+    plot_w, plot_h = width - left - right, height - top - bottom
+    out = [f'<svg viewBox="0 0 {width} {height}" role="img" class="chart" aria-label="{html.escape(title)}">']
+    for i in range(5):
+        y = top + plot_h * (1 - i / 4)
+        out.append(f'<line x1="{left}" y1="{y:.1f}" x2="{width - right}" y2="{y:.1f}" class="grid"/>'
+                   f'<text x="{left - 6}" y="{y + 4:.1f}" class="ax" text-anchor="end">{peak * i / 4:g}</text>')
+    slot = plot_w / len(values)
+    bar = min(slot * 0.62, 42)
+    step = 1 if len(values) <= 10 else 2 if len(values) <= 16 else 3
+    for i, (value, label) in enumerate(zip(values, labels)):
+        cx = left + slot * (i + 0.5)
+        h = plot_h * value / peak
+        out.append(f'<g><title>{html.escape(str(label))}: {value:.0f} {html.escape(unit)}</title>'
+                   f'<rect x="{cx - bar / 2:.1f}" y="{top + plot_h - h:.1f}" width="{bar:.1f}" '
+                   f'height="{max(h, 1):.1f}" rx="4" class="bar{"" if i < len(values) - 1 else " latest"}"/>'
+                   f'<text x="{cx:.1f}" y="{top + plot_h - h - 6:.1f}" text-anchor="middle" class="val">'
+                   f'{value:.0f}</text>')
+        if i % step == 0:
+            out.append(f'<text x="{cx:.1f}" y="{height - 8}" text-anchor="middle" class="ax">'
+                       f'{html.escape(str(label))}</text>')
+        out.append("</g>")
+    out.append("</svg>")
+    return "".join(out)
+
+
 def progress_html(rows: Sequence[Dict], labels: Dict[str, str]) -> str:
     """Patient progress summary (session log rows) for sharing with a care team. Metrics only, no video."""
-    def num(v):
-        try:
-            return float(v)
-        except (TypeError, ValueError):
-            return None
+    from .progress import num, summary as progress_summary
 
-    body, chart = [], []
+    st = progress_summary(rows)
     recent = list(rows)[-20:]
-    peak = max([num(r.get("count")) or 0 for r in recent] + [1])
-    for i, r in enumerate(recent):
-        c = num(r.get("count")) or 0
-        h = 150 * c / peak
-        x = 40 + i * 34
-        chart.append(f'<g><title>{html.escape(r.get("date", "")[:16])}: {c:.0f}</title>'
-                     f'<rect x="{x}" y="{170 - h:.1f}" width="24" height="{max(h, 1):.1f}" rx="4" fill="#257de0"/>'
-                     f'<text x="{x + 12}" y="{164 - h:.1f}" text-anchor="middle">{c:.0f}</text>'
-                     f'<text x="{x + 12}" y="188" text-anchor="middle" class="ax">{r.get("date", "")[5:10]}</text></g>')
+    per_day: Dict[str, int] = {}
+    for row in recent:
+        day = str(row.get("date", ""))[:10]
+        per_day[day] = per_day.get(day, 0) + 1
+
+    def practice_label(row):
+        stamp = str(row.get("date", ""))
+        text = stamp[5:10].replace("-", "/")
+        return text + (" " + stamp[11:16] if per_day.get(stamp[:10], 0) > 1 and len(stamp) >= 16 else "")
+
+    chart = _progress_svg([num(r.get("count")) or 0 for r in recent],
+                          [practice_label(r) for r in recent], "Repetitions per practice")
+    weekly = st["weekly"]
+    week_chart = _progress_svg([w["reps"] for w in weekly],
+                               [w["week_start"].strftime("%d/%m") for w in weekly],
+                               "Repetitions per week")
+    cards = "".join(
+        f'<div class="card"><span>{html.escape(title)}</span><b>{value}</b><small>{html.escape(note)}</small></div>'
+        for title, value, note in (
+            ("Practices", f"{st['sessions']}", f"{st['active_days']} active day(s)"),
+            ("Repetitions", f"{st['total_reps']:.0f}", "counted by the tracker"),
+            ("Median practice", fmt(st["median_reps"], "{:.0f}"), "repetitions per session"),
+            ("Average pace", fmt(st["avg_rate"], "{:.0f}"), "repetitions per minute"),
+            ("Last 7 days", f"{st['week_sessions']}", f"{st['week_reps']:.0f} repetitions"),
+            ("Current streak", f"{st['streak_days']}", "consecutive practice day(s)")))
+    body = []
     for r in reversed(list(rows)):
         dur, cnt = num(r.get("duration_s")), num(r.get("count"))
         frames = num(r.get("frames")) or 0
-        acc = num(r.get("accepted_frames"))
+        acc = num(r.get("accepted_frames")) or 0
         body.append("<tr>" + "".join(f"<td>{v}</td>" for v in (
-            html.escape(r.get("date", "")[:16].replace("T", " ")),
-            html.escape(labels.get(r.get("exercise", ""), r.get("exercise", ""))), html.escape(r.get("hand", "")),
+            html.escape(str(r.get("date", ""))[:16].replace("T", " ")),
+            html.escape(labels.get(str(r.get("exercise", "")), str(r.get("exercise", "")))),
+            html.escape(str(r.get("hand", ""))),
             fmt(cnt, "{:.0f}"), fmt(cnt * 60 / dur if cnt is not None and dur else None, "{:.0f}"),
             fmt(dur, "{:.0f} s"), fmt(num(r.get("mean_amplitude")), "{:.2f}"),
-            fmt(num(r.get("slowing")), "{:+.0%}"), fmt(acc / frames if acc is not None and frames else None, "{:.0%}"),
+            fmt(num(r.get("slowing")), "{:+.0%}"), fmt(acc / frames if frames else None, "{:.0%}"),
             "yes" if str(r.get("calibrated")) == "True" else "no")) + "</tr>")
-    width = max(40 + len(recent) * 34 + 10, 300)
-    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Hand practice progress</title>
-<meta name="viewport" content="width=device-width,initial-scale=1"><style>
-:root{{color-scheme:light dark;--t:#191919;--m:#666;--l:#e4e4e2}}
-@media (prefers-color-scheme:dark){{:root{{--t:#efefef;--m:#9c9c9c;--l:#2e2e2e}}body{{background:#161616}}}}
-body{{font:15px/1.5 system-ui,"Segoe UI",sans-serif;color:var(--t);max-width:1000px;margin:40px auto;padding:0 24px}}
-h1{{margin:0}}p{{color:var(--m)}}table{{border-collapse:collapse;width:100%;font-size:14px;
-font-variant-numeric:tabular-nums}}th,td{{text-align:left;padding:7px 9px;border-bottom:1px solid var(--l)}}
-th{{color:var(--m);font-size:12px}}svg text{{font:12px system-ui;fill:var(--t)}}svg .ax{{fill:var(--m)}}
-</style></head><body><h1>Hand practice progress</h1>
-<p>{len(rows)} practice session(s). Movement counts from an on-device camera tracker; no video was recorded.
-This is a practice log, not a clinical assessment.</p>
-<h2>Repetitions, last {len(recent)} sessions</h2><svg viewBox="0 0 {width} 196" width="{width}">{''.join(chart)}</svg>
-<h2>All sessions</h2><table><thead><tr><th>Date</th><th>Exercise</th><th>Hand</th><th>Reps</th><th>Per min</th>
-<th>Time</th><th>Mean range</th><th>Slowing</th><th>Tracked</th><th>Calibrated</th></tr></thead>
-<tbody>{''.join(body)}</tbody></table></body></html>"""
+    if st["sessions"]:
+        summary_text = (f"{st['sessions']} practice sessions between {st['first_day']} and {st['last_day']}: "
+                        f"{st['total_reps']:.0f} repetitions, median {fmt(st['median_reps'], '{:.0f}')} per "
+                        f"practice. Practised on {st['active_days']} day(s), current streak "
+                        f"{st['streak_days']} day(s).")
+    else:
+        summary_text = "No practices have been saved yet."
+    breakdown = "".join(
+        "<tr>" + "".join(f"<td>{v}</td>" for v in (
+            html.escape(labels.get(item["exercise"], item["exercise"])), f"{item['sessions']}",
+            f"{item['reps']:.0f}", fmt(item["rate"], "{:.0f}"), fmt(item["tracked"], "{:.0%}"))) + "</tr>"
+        for item in st["exercises"])
+    generated = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<title>HandRehab progress summary</title><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{{color-scheme:light dark;--bg:#fff;--panel:#f5f7f8;--t:#191919;--m:#5f6b73;--l:#e1e6e9;
+--accent:#0f8a72;--accent-soft:#8fd9c9}}
+@media (prefers-color-scheme:dark){{:root{{--bg:#12181d;--panel:#1a232b;--t:#eef3f7;--m:#9fb0be;
+--l:#2b3944;--accent:#4fd8b4;--accent-soft:#2f8f7a}}}}
+*{{box-sizing:border-box}}body{{margin:0 auto;padding:40px 24px 60px;max-width:1040px;background:var(--bg);
+color:var(--t);font:15px/1.55 system-ui,"Segoe UI",sans-serif}}
+h1{{margin:0 0 4px;font-size:30px}}h2{{margin:34px 0 12px;font-size:18px}}
+.sub{{margin:0;color:var(--m)}}.note{{color:var(--m);font-size:13px}}
+.cards{{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px;margin:22px 0 4px}}
+.card{{background:var(--panel);border:1px solid var(--l);border-radius:12px;padding:12px 14px}}
+.card span{{display:block;color:var(--m);font-size:11px;font-weight:700;letter-spacing:.05em;text-transform:uppercase}}
+.card b{{display:block;font-size:27px;line-height:1.25;margin-top:3px;color:var(--accent)}}
+.card small{{color:var(--m);font-size:12px}}
+.chart{{display:block;width:100%;height:auto;margin-top:4px}}
+.chart .grid{{stroke:var(--l);stroke-width:1}}
+.chart .bar{{fill:var(--accent-soft)}}.chart .bar.latest{{fill:var(--accent)}}
+.chart .ax{{fill:var(--m);font-size:12px}}.chart .val{{fill:var(--t);font-size:12px;font-weight:600}}
+.tw{{overflow-x:auto;border:1px solid var(--l);border-radius:12px}}
+table{{border-collapse:collapse;width:100%;font-size:14px;font-variant-numeric:tabular-nums}}
+th,td{{text-align:left;padding:8px 10px;border-bottom:1px solid var(--l);white-space:nowrap}}
+th{{background:var(--panel);color:var(--m);font-size:11px;letter-spacing:.04em;text-transform:uppercase;
+position:sticky;top:0}}tbody tr:last-child td{{border-bottom:0}}
+footer{{margin-top:34px;color:var(--m);font-size:12px}}
+@media print{{body{{max-width:none;padding:0}}.card{{break-inside:avoid}}}}
+</style></head><body>
+<header><h1>HandRehab progress summary</h1>
+<p class="sub">On-device hand rehabilitation tracker · {generated}</p></header>
+<p>{html.escape(summary_text)} Movement counts come from an on-device camera tracker; no video or images
+were recorded. This is a practice log, not a clinical assessment.</p>
+<div class="cards">{cards}</div>
+<h2>Repetitions, last {len(recent)} practice(s)</h2>{chart}
+<h2>Repetitions per week</h2>{week_chart}
+<h2>By exercise</h2><div class="tw"><table><thead><tr><th>Exercise</th><th>Practices</th>
+<th>Repetitions</th><th>Average per minute</th><th>Hand tracked</th></tr></thead>
+<tbody>{breakdown}</tbody></table></div>
+<h2>All sessions</h2><div class="tw"><table><thead><tr><th>Date</th><th>Exercise</th><th>Hand</th>
+<th>Reps</th><th>Per min</th><th>Time</th><th>Mean range</th><th>Slowing</th><th>Tracked</th>
+<th>Calibrated</th></tr></thead><tbody>{''.join(body)}</tbody></table></div>
+<footer>Range and slowing compare the second half of a practice with the first. Generated by HandRehab on the
+device that recorded the sessions.</footer></body></html>"""
 
 
 def write_csv(results: Sequence[Dict], path: Path) -> Path:

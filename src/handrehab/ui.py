@@ -13,7 +13,6 @@ from __future__ import annotations
 import collections
 import csv
 import glob
-import shutil
 import statistics
 import threading
 import time
@@ -29,7 +28,8 @@ from .calibration import CalibrationError, ProfileStore, fit, range_percent
 from .evidence import EVIDENCE_DIR, save_capture
 from .exercises import LABELS
 from .live import LiveSession
-from .session import log_session
+from .progress import summary as progress_summary
+from .session import FIELDS as SESSION_FIELDS, log_session
 from .telemetry import TelemetrySampler, decode_throttled
 
 ENGINE_ORDER = ["tflite", "coral", "hailo", "mediapipe", "synthetic"]
@@ -169,9 +169,11 @@ class App:
         self.session: LiveSession = None
         self.mode = None                     # "practice" | "calibrate"
         self.goal = 0
+        self.goal_announced = False
         self.last_count = 0
         self.last_frame_id = -1
         self.countdown_left = 0
+        self._overlay_mode = None          # "countdown" | "paused" | "goal"
         self.calib_started = 0.0
         self.display_lat = collections.deque(maxlen=90)
         self.display_all = []          # every capture-to-screen latency of the current practice
@@ -400,16 +402,20 @@ class App:
         self.hand_var = tk.StringVar(value="right")
         hand_row = ttk.Frame(side, style="Panel.TFrame")
         hand_row.pack(fill="x")
+        self.hand_buttons = []
         for text, value in (("Right", "right"), ("Left", "left")):
-            ttk.Radiobutton(hand_row, text=text, variable=self.hand_var, value=value,
-                            command=self._setup_changed).pack(side="left", expand=True, fill="x")
+            button = ttk.Radiobutton(hand_row, text=text, variable=self.hand_var, value=value,
+                                     command=self._setup_changed)
+            button.pack(side="left", expand=True, fill="x")
+            self.hand_buttons.append(button)
 
         goal_row = ttk.Frame(side, style="Panel.TFrame")
         goal_row.pack(fill="x", pady=(10, 0))
         ttk.Label(goal_row, text="REPETITION GOAL", style="Field.TLabel").pack(side="left")
         self.goal_var = tk.StringVar(value="20")
-        ttk.Spinbox(goal_row, from_=0, to=500, increment=5, textvariable=self.goal_var, width=6,
-                    font=self._f(12)).pack(side="right")
+        self.goal_spin = ttk.Spinbox(goal_row, from_=0, to=500, increment=5, textvariable=self.goal_var, width=6,
+                                     font=self._f(12))
+        self.goal_spin.pack(side="right")
 
         ttk.Label(side, text="PROCESSING ENGINE", style="Field.TLabel").pack(anchor="w", pady=(12, 4))
         self.engine_names = {}
@@ -449,8 +455,9 @@ class App:
         self.camera_toggle.pack(anchor="w", pady=(6, 0))
         self.camera_panel = ttk.Frame(side, style="Panel.TFrame")
         ttk.Checkbutton(self.camera_panel, text="Mirror the preview", variable=self.mirror_var).pack(anchor="w")
-        ttk.Checkbutton(self.camera_panel, text="Smooth landmarks (One Euro filter)",
-                        variable=self.smooth_var).pack(anchor="w")
+        self.smooth_check = ttk.Checkbutton(self.camera_panel, text="Smooth landmarks (One Euro filter)",
+                                            variable=self.smooth_var)
+        self.smooth_check.pack(anchor="w")
         ttk.Checkbutton(self.camera_panel, text="Sound on each repetition", variable=self.sound_var).pack(anchor="w")
         self.autocap_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(self.camera_panel, text="Capture screenshot + benchmark when I finish",
@@ -458,7 +465,8 @@ class App:
         ttk.Label(self.camera_panel, text="Camera: number, video file, 'pi' or 'synthetic'",
                   style="Muted.TLabel", font=self._f(9)).pack(anchor="w", pady=(6, 0))
         self.source_var = tk.StringVar(value=source)
-        ttk.Entry(self.camera_panel, textvariable=self.source_var, font=self._f(12)).pack(fill="x", pady=(3, 0))
+        self.source_entry = ttk.Entry(self.camera_panel, textvariable=self.source_var, font=self._f(12))
+        self.source_entry.pack(fill="x", pady=(3, 0))
         self._setup_changed()
         self._engine_changed()
 
@@ -701,6 +709,16 @@ class App:
         if hint is not None:
             self.hint_var.set(hint)
 
+    def _show_overlay(self, text, mode, size=84, color=Theme.ACCENT, rely=0.5):
+        self._overlay_mode = mode
+        self.overlay.configure(text=text, font=self._f(size, True), fg=color)
+        self.overlay.place(relx=0.5, rely=rely, anchor="center")
+
+    def _hide_overlay(self, mode=None):
+        if mode is None or self._overlay_mode == mode:
+            self.overlay.place_forget()
+            self._overlay_mode = None
+
     def _engine_label(self, key):
         return next((label for label, k in self.engine_names.items() if k == key), ENGINE_LABELS["tflite"])
 
@@ -748,8 +766,15 @@ class App:
         state = "disabled" if locked else "readonly"
         for widget in (self.exercise_box, self.engine_box):
             widget.configure(state=state)
+        for widget in self.hand_buttons:
+            widget.configure(state="disabled" if locked else "normal")
+        self.goal_spin.configure(state="disabled" if locked else "normal")
+        self.source_entry.configure(state="disabled" if locked else "normal")
+        self.smooth_check.configure(state="disabled" if locked else "normal")
         self.cal_button.configure(state="disabled" if locked else "normal")
-        if not locked:
+        if locked:
+            self.cal_reset.configure(state="disabled")
+        else:
             self._setup_changed()
 
     # ================================================================== sessions
@@ -780,8 +805,10 @@ class App:
             return
         self.mode = "practice"
         self.goal = max(0, int(_num(self.goal_var.get())))
+        self.goal_announced = False
         self.last_count = 0
         self.countdown_left = 3
+        self._hide_overlay()
         self._lock_setup(True)
         self.start_button.configure(state="disabled")
         for key, text in (("count", "0"), ("rate", "0"), ("time", "0:00"), ("range", "–")):
@@ -789,7 +816,7 @@ class App:
             self.metric[key][1].configure(text="")
         self._update_goal(0)
         self._set_status(f"Get ready. Hold your {self.hand_var.get()} hand up to the camera.", "info",
-                         "Counting starts after the countdown.")
+                         "Counting starts after the countdown · Esc cancels.")
         self.root.after(400, self._countdown)
 
     def _countdown(self):
@@ -802,12 +829,11 @@ class App:
         if s.state == "error":
             return
         if self.countdown_left > 0:
-            self.overlay.configure(text=str(self.countdown_left))
-            self.overlay.place(relx=0.5, rely=0.5, anchor="center")
+            self._show_overlay(str(self.countdown_left), "countdown")
             self.countdown_left -= 1
             self.root.after(1000, self._countdown)
             return
-        self.overlay.place_forget()
+        self._hide_overlay("countdown")
         s.begin_counting()
         self.pause_button.configure(state="normal", text="Pause")
         self.stop_button.configure(state="normal")
@@ -825,8 +851,15 @@ class App:
 
     def finish(self):
         s = self.session
-        if (s is None or self.mode != "practice" or s.state not in ("counting", "paused", "ended")
-                or self._busy):
+        if s is None or self.mode != "practice" or self._busy:
+            return
+        if s.state in ("starting", "preview"):     # Esc during the countdown cancels without saving
+            self._end_session()
+            self.preview.configure(image="", text="Practice cancelled.\n\nPress Start practice when you are ready.")
+            self.preview.image = None
+            self._set_status("Practice cancelled.", "info", "Nothing was saved. Press Start practice when you are ready.")
+            return
+        if s.state not in ("counting", "paused", "ended"):
             return
         self._busy = True        # a capture refreshes the window; that must not re-enter finish()
         try:
@@ -872,7 +905,7 @@ class App:
         self.session = None
         self.mode = None
         self.countdown_left = 0
-        self.overlay.place_forget()
+        self._hide_overlay()
         self.hud.place_forget()
         self.big_count.place_forget()
         self._lock_setup(False)
@@ -907,10 +940,13 @@ class App:
                       ("Pauses", str(m.get("pauses", 0)))]
         if "touch_accuracy" in m:
             items += [("Touches", str(m["touches"])), ("In order", _fmt(m["touch_accuracy"], "{:.0%}"))]
+        if "in_range_pct" in m:
+            items += [("Full-range reps", f"{m['in_range_reps']} · {m['in_range_pct']:.0%}")]
         for i, (k, v) in enumerate(items):
             card, value, _sub = self._card(grid, k.upper(), v, size=18)
             card.grid(row=i // 4, column=i % 4, padx=4, pady=4, sticky="nsew")
-        tk.Label(win, text="Range and speed changes compare the second half of the practice with the first. "
+        tk.Label(win, text="Full-range repetitions cover at least 70% of your calibrated movement. "
+                           "Range and speed changes compare the second half of the practice with the first. "
                            "These are practice measurements, not a clinical assessment.", bg=T.PANEL, fg=T.FAINT,
                  font=self._f(9), wraplength=560, justify="left").pack(anchor="w", pady=(12, 6))
         if m.get("benchmark_file"):
@@ -920,7 +956,15 @@ class App:
         elif m.get("benchmark_error"):
             tk.Label(win, text=f"Benchmark file not saved: {m['benchmark_error']}", bg=T.PANEL, fg=T.WARN,
                      font=self._f(9), wraplength=560, justify="left").pack(anchor="w")
-        ttk.Button(win, text="Close", style="Accent.TButton", command=win.destroy).pack(anchor="e", pady=(8, 0))
+        actions = tk.Frame(win, bg=T.PANEL)
+        actions.pack(fill="x", pady=(8, 0))
+
+        def again():
+            win.destroy()
+            self.start()
+
+        ttk.Button(actions, text="Practice again", style="Accent.TButton", command=again).pack(side="right")
+        ttk.Button(actions, text="Close", command=win.destroy).pack(side="right", padx=(0, 6))
         win.bind("<Escape>", lambda _e: win.destroy())
         win.bind("<F12>", lambda _e: self._capture_summary(win))
         if self.autocap_var.get():
@@ -1013,7 +1057,7 @@ class App:
         config = device.config_label(s.backend, self.fp)
         where = ""
         if s.placement:
-            names = {"cpu": "CPU", "edgetpu": "Coral TPU"}
+            names = {"cpu": "CPU", "edgetpu": "Coral TPU", "hailo": "Hailo-8"}
             where = f"  ·  detector on {names.get(s.placement.get('palm'), '?')}, " \
                     f"landmarks on {names.get(s.placement.get('landmark'), '?')}"
         elif s.backend == "hailo":
@@ -1036,6 +1080,11 @@ class App:
                 self.hint_var.set(f"Recording your range… {n} samples")
             return
         level, text = snap["status"]
+        if snap["state"] == "paused":
+            if self._overlay_mode != "paused":
+                self._show_overlay("Paused", "paused", size=42, color=Theme.INFO)
+        elif self._overlay_mode == "paused":
+            self._hide_overlay("paused")
         counting = snap["state"] in ("counting", "paused")
         if snap["state"] == "counting":
             ui_level = {"ok": "ok", "wrong": "warn", "none": "warn", "low": "warn"}.get(level, "info")
@@ -1058,10 +1107,13 @@ class App:
             if cyc is not None:
                 pct = range_percent(cyc.amplitude, s.calibration)
                 if pct is not None:
-                    self.metric["range"][0].configure(text=f"{pct:.0f}%")
-                    self.metric["range"][1].configure(text="of your calibrated range")
+                    color = Theme.ACCENT if pct >= 85 else Theme.WARN if pct < 50 else Theme.TEXT
+                    note = ("full range · well done" if pct >= 85 else
+                            "smaller than your range" if pct < 50 else "of your calibrated range")
+                    self.metric["range"][0].configure(text=f"{pct:.0f}%", fg=color)
+                    self.metric["range"][1].configure(text=note)
                 else:
-                    self.metric["range"][0].configure(text=f"{cyc.amplitude:.2f}")
+                    self.metric["range"][0].configure(text=f"{cyc.amplitude:.2f}", fg=Theme.TEXT)
                     self.metric["range"][1].configure(text="palm lengths")
             if snap["expected_finger"]:
                 self.metric["range"][0].configure(text=snap["expected_finger"].title())
@@ -1158,6 +1210,12 @@ class App:
         self.goal_bar.configure(value=min(100, 100 * count / self.goal))
         self.goal_text.configure(text=f"Goal reached: {count} of {self.goal}. Great work!" if count >= self.goal
                                  else f"{count} of {self.goal} repetitions · {self.goal - count} to go")
+        if count >= self.goal and not self.goal_announced:
+            self.goal_announced = True
+            self._show_overlay(f"Goal reached\n{count} of {self.goal}", "goal", size=32)
+            if self.sound_var.get():
+                self.root.bell()
+            self.root.after(3000, lambda: self._hide_overlay("goal"))
 
     # ================================================================== system monitor
     def _monitor_loop(self):
@@ -1343,7 +1401,7 @@ class App:
         tel = self.telemetry.latest()
         perf = s.window_stats(10.0) if s is not None else {}
         snap = s.snapshot(self.last_frame_id) if s is not None else {}
-        names = {"cpu": "CPU", "edgetpu": "Coral Edge TPU"}
+        names = {"cpu": "CPU", "edgetpu": "Coral Edge TPU", "hailo": "Hailo-8"}
         placement = getattr(s, "placement", None) if s is not None else None
         if placement:
             where = (f"palm detector on {names.get(placement.get('palm'), '?')} · "
@@ -1432,7 +1490,6 @@ class App:
         return rows
 
     def refresh_history(self):
-        import datetime as dt
         rows = self._filtered_rows()
         for item in self.table.get_children():
             self.table.delete(item)
@@ -1448,16 +1505,20 @@ class App:
                 _fmt(-_num(slowing, None) if slowing not in (None, "") else None, "{:+.0%}"),
                 _fmt(_num(acc) / frames if acc not in (None, "") and frames else None, "{:.0%}"),
                 row.get("backend", "")))
-        counts = [_num(r.get("count")) for r in rows]
-        rates = [_num(r.get("count")) * 60 / _num(r.get("duration_s")) for r in rows if _num(r.get("duration_s")) > 0]
-        week_ago = (dt.datetime.now() - dt.timedelta(days=7)).isoformat()
-        week = [r for r in rows if r.get("date", "") >= week_ago]
-        self.stat["sessions"][0].configure(text=str(len(rows)))
-        self.stat["total"][0].configure(text=f"{sum(counts):.0f}")
-        self.stat["best"][0].configure(text=f"{max(counts):.0f}" if counts else "–")
-        self.stat["rate"][0].configure(text=f"{statistics.fmean(rates):.0f}" if rates else "–")
-        self.stat["week"][0].configure(text=str(len(week)))
-        self.stat["week"][1].configure(text=f"{sum(_num(r.get('count')) for r in week):.0f} repetitions")
+        st = progress_summary(rows)
+        self.stat["sessions"][0].configure(text=str(st["sessions"]))
+        self.stat["sessions"][1].configure(text=f"{st['active_days']} active day(s)")
+        self.stat["total"][0].configure(text=f"{st['total_reps']:.0f}")
+        self.stat["total"][1].configure(text="across all practices")
+        self.stat["best"][0].configure(text=f"{st['best_session']:.0f}" if st["best_session"] is not None else "–")
+        self.stat["best"][1].configure(text="repetitions in one practice")
+        self.stat["rate"][0].configure(text=f"{st['avg_rate']:.0f}" if st["avg_rate"] is not None else "–")
+        self.stat["rate"][1].configure(text="average per practice")
+        self.stat["week"][0].configure(text=str(st["week_sessions"]))
+        detail = f"{st['week_reps']:.0f} reps · {st['week_days']} days"
+        self.stat["week"][1].configure(text=detail)
+        if st["streak_days"]:
+            self.stat["week"][1].configure(text=f"{detail} · {st['streak_days']}-day streak")
         self._draw_trend(rows)
         self._draw_rate_trend(rows)
 
@@ -1497,14 +1558,25 @@ class App:
         self.rate_chart.draw(vals, "{:.0f}")
 
     def export_csv(self):
-        if not self.log_path.exists():
+        rows = self._filtered_rows()
+        if not rows:
             messagebox.showinfo("Nothing to export", "No practice has been saved yet.", parent=self.root)
             return
-        target = filedialog.asksaveasfilename(parent=self.root, defaultextension=".csv",
-                                              initialfile="hand_practice_sessions.csv",
+        exercise = self.exercise_ids.get(self.filter_var.get())
+        initial = f"hand_practice_{exercise}.csv" if exercise else "hand_practice_sessions.csv"
+        target = filedialog.asksaveasfilename(parent=self.root, defaultextension=".csv", initialfile=initial,
                                               filetypes=[("CSV", "*.csv")])
-        if target:
-            shutil.copyfile(self.log_path, target)
+        if not target:
+            return
+        fields = list(SESSION_FIELDS)
+        for row in rows:
+            for key in row:
+                if key not in fields:
+                    fields.append(key)
+        with Path(target).open("w", newline="", encoding="utf-8") as stream:
+            writer = csv.DictWriter(stream, fieldnames=fields)
+            writer.writeheader()
+            writer.writerows(rows)
 
     def export_progress(self):
         from .report import progress_html

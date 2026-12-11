@@ -156,7 +156,7 @@ def backend_status(fp: Optional[Dict] = None) -> Dict[str, Tuple[bool, str]]:
             "" if acc.get("coral_usb_speed_mbps") in (None, "5000")
                                   else f" (warning: USB link {acc['coral_usb_speed_mbps']} Mb/s, use a USB 3 port)")
     out["coral"] = (coral_hw and coral_models and has_tflite, coral_reason)
-    hailo_models = models.HAILO_PALM.exists() and models.HAILO_LANDMARK.exists()
+    hailo_models = models.HAILO_LANDMARK.exists()          # palm HEF optional: palm detector falls back to CPU
     if not acc["hailo"]:
         hailo_reason = "no Hailo device (/dev/hailo0)"
     elif not rt.get("hailort"):
