@@ -141,9 +141,16 @@ class FingerSequence(Exercise):
     signal_label = "Thumb to nearest fingertip (palm lengths)"
     ORDER = ["index", "middle", "ring", "little"]
 
-    def __init__(self, touch: float = 0.30, release: float = 0.50, **kw):
+    def __init__(self, touch: float = 0.30, release: float = 0.50, confirm: int = 2,
+                 switch_margin: float = 0.10, **kw):
         super().__init__(**kw)
         self.touch, self.release = touch, release
+        # A touch needs `confirm` consecutive frames on the same finger, so one bad landmark frame is not a touch.
+        # Fingertips sit closer together than `release`, so a thumb sliding to the next finger never releases the
+        # previous one: another finger takes over once it is nearer by `switch_margin` palm lengths.
+        self.confirm, self.switch_margin = confirm, switch_margin
+        self._candidate: Optional[str] = None
+        self._candidate_frames = 0
         self.touching: Optional[str] = None
         self.touches: List[str] = []
         self.correct = 0
@@ -167,6 +174,7 @@ class FingerSequence(Exercise):
         if self.touching is not None:
             self.partial_resets += 1
         self.touching = None
+        self._candidate = None
         self._suppress_until_release = True
 
     def update(self, f: HandFrame) -> None:
@@ -178,12 +186,22 @@ class FingerSequence(Exercise):
             if self.last_value >= self.release:
                 self._suppress_until_release = False
             return
+        name = min(d, key=d.get)
         if self.touching is not None:
             if d[self.touching] >= self.release:
                 self.touching = None
+            elif not (name != self.touching and d[name] <= self.touch
+                      and d[self.touching] - d[name] >= self.switch_margin):
+                self._candidate = None
+                return
+        if d[name] > self.touch:
+            self._candidate = None
             return
-        name = min(d, key=d.get)
-        if d[name] <= self.touch:
+        if name != self._candidate:
+            self._candidate, self._candidate_frames = name, 0
+        self._candidate_frames += 1
+        if self._candidate_frames >= self.confirm:
+            self._candidate = None
             self.touching = name
             self.touches.append(name)
             if name == self.ORDER[self._expected]:

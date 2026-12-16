@@ -105,12 +105,47 @@ def test_finger_sequence():
     for name in ["index", "middle", "ring", "little"] * 2:
         p = make_hand(1.0)
         tip = {"index": 8, "middle": 12, "ring": 16, "little": 20}[name]
-        for pos in (p[tip], p[tip] + [0.5, 0, 0]):   # touch, then release
+        for pos in (p[tip], p[tip], p[tip] + [0.5, 0, 0]):   # touch for two frames, then release
             q = p.copy()
             q[4] = pos
             ex.update(HandFrame(t=t, points=q, score=0.9))
-            t += 0.1
+            t += 0.07
     assert ex.sequences == 2 and ex.correct == 8
+
+
+def sequence_hand(finger):
+    """Fingertips 0.3 palm lengths apart; the thumb on `finger`, or well away from all of them for None."""
+    p = np.zeros((21, 3), np.float32)
+    p[:, :2] = 0.5
+    p[0] = (0.5, 0.6, 0)
+    p[9] = (0.5, 0.5, 0)            # palm length 0.1
+    tips = {"index": 8, "middle": 12, "ring": 16, "little": 20}
+    for k, i in enumerate(tips.values()):
+        p[i] = (0.40 + 0.03 * k, 0.30, 0)
+    p[4] = p[tips[finger]] if finger else (0.45, 0.42, 0)
+    return p
+
+
+def feed_sequence(ex, fingers):
+    for i, finger in enumerate(fingers):
+        ex.update(HandFrame(t=i * 0.07, points=sequence_hand(finger), score=0.9))
+    return ex
+
+
+def test_finger_sequence_ignores_a_one_frame_glitch():
+    ex = feed_sequence(FingerSequence(), [None, "index", "index", None, None, "little", None, None,
+                                          "middle", "middle", None, "ring", "ring", None, "little", "little", None])
+    assert ex.touches == ["index", "middle", "ring", "little"] and ex.sequences == 1
+
+
+def test_finger_sequence_counts_a_slide_to_the_next_finger():
+    ex = feed_sequence(FingerSequence(), [None] + [f for f in FingerSequence.ORDER for _ in range(3)] + [None])
+    assert ex.touches == FingerSequence.ORDER and ex.sequences == 1
+
+
+def test_finger_sequence_held_touch_counts_once():
+    ex = feed_sequence(FingerSequence(), [None] + ["index"] * 30)
+    assert ex.touches == ["index"]
 
 
 def test_low_confidence_frames_skipped():
@@ -131,3 +166,16 @@ def test_session_log(tmp_path):
     assert rows[-1]["partial_resets"] == "2" and rows[-1]["in_range_reps"] == "4"
     assert float(rows[-1]["in_range_pct"]) == 0.8
     assert "in_range_pct" in lines[0]
+
+
+def test_precise_landmarks_replaces_the_int8_model_with_the_float_one():
+    from handrehab.backends.blaze import BlazeHandTracker
+    palm, int8, float32 = object(), object(), object()
+    tracker = BlazeHandTracker(palm, int8, min_presence=0.6)
+    tracker.fallback_landmark = float32
+    tracker.placement = {"palm": "cpu", "landmark": "edgetpu"}
+    tracker.use_precise_landmarks()
+    assert tracker.landmark is float32 and tracker.fallback_landmark is None
+    assert tracker.placement == {"palm": "cpu", "landmark": "cpu"} and tracker.min_presence == 0.5
+    tracker.use_precise_landmarks()   # idempotent
+    assert tracker.landmark is float32

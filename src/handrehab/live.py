@@ -141,6 +141,10 @@ class LiveSession:
         tracker = gen = None
         try:
             tracker = create_tracker(self.backend, **self.backend_kw)
+            if self.exercise_name == "finger_sequence":
+                precise = getattr(tracker, "use_precise_landmarks", None)
+                if precise:
+                    precise()
             self.tracker_name = tracker.name
             self.placement = getattr(tracker, "placement", None)
             self.model_paths = dict(getattr(tracker, "model_paths", {}) or {})

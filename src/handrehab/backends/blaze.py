@@ -247,9 +247,24 @@ class BlazeHandTracker(HandTracker):
         self.fallback_landmark = None
         self.fallback_below = 0.8
         self.fallback_frames = 0
+        self._retired_landmark = None
         self._side: Optional[str] = None
         self._flip_count = 0
         self.handedness_flips_suppressed = 0
+
+    def use_precise_landmarks(self) -> None:
+        """Run the float fallback model on every frame, for exercises that compare neighbouring fingertips.
+
+        Switching between the INT8 and float models from frame to frame moves the fingertips enough to change
+        which one is nearest to the thumb. No effect when there is no fallback model (CPU, Hailo)."""
+        if self.fallback_landmark is None:
+            return
+        self._retired_landmark = self.landmark
+        self.landmark, self.fallback_landmark = self.fallback_landmark, None
+        self.min_presence = 0.5
+        placement = getattr(self, "placement", None)
+        if placement:
+            self.placement = dict(placement, landmark="cpu")
 
     def select_hand(self, handedness: str) -> None:
         super().select_hand(handedness)
@@ -357,7 +372,7 @@ class BlazeHandTracker(HandTracker):
         return probe() if probe else {}
 
     def close(self) -> None:
-        for engine in (self.palm, self.landmark, self.fallback_landmark):
+        for engine in (self.palm, self.landmark, self.fallback_landmark, self._retired_landmark):
             closer = getattr(engine, "close", None)
             if closer:
                 closer()
